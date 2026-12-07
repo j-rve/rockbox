@@ -91,14 +91,6 @@
  * volumes that would slow cache probing. IOC_MAP_NUM_ENTRIES is the number
  * for each map per volume. The buffers themselves are shared.
  */
-#if MEMORYSIZE < 8
-#define DC_NUM_ENTRIES      32
-#define DC_MAP_NUM_ENTRIES  128
-#else
-#define DC_NUM_ENTRIES      64
-#define DC_MAP_NUM_ENTRIES  256
-#endif /* MEMORYSIZE */
-
 /* increasing this will increase the total memory used by the cache; the
    cache, as noted in disk_cache.h, has other minimum requirements that may
    prevent reducing its number of entries in order to compensate */
@@ -112,5 +104,35 @@
 #else
 #define DC_CACHE_BUFSIZE    SECTOR_SIZE
 #endif
+
+/* Minimum number of entries: buffers are also lent out to open file and
+ * directory streams, so never go below these. */
+#if MEMORYSIZE < 8
+#define DC_MIN_ENTRIES      32
+#else
+#define DC_MIN_ENTRIES      64
+#endif /* MEMORYSIZE */
+
+/* Total cache size in bytes. Directory sectors are cached, so this should be
+ * large enough to hold the directories that path lookups repeatedly rescan,
+ * e.g. a top-level music folder with thousands of entries; an LRU cache
+ * smaller than a directory gets no hits while scanning it. A target may
+ * define DC_CACHE_BYTES in its config to override this. */
+#ifndef DC_CACHE_BYTES
+#if defined(BOOTLOADER) || MEMORYSIZE < 8
+#define DC_CACHE_BYTES      0                   /* minimum only */
+#elif MEMORYSIZE < 32
+#define DC_CACHE_BYTES      (128*1024)
+#else
+#define DC_CACHE_BYTES      (512*1024)
+#endif
+#endif /* DC_CACHE_BYTES */
+
+#if DC_CACHE_BYTES / DC_CACHE_BUFSIZE > DC_MIN_ENTRIES
+#define DC_NUM_ENTRIES      (DC_CACHE_BYTES / DC_CACHE_BUFSIZE)
+#else
+#define DC_NUM_ENTRIES      DC_MIN_ENTRIES
+#endif
+#define DC_MAP_NUM_ENTRIES  (DC_NUM_ENTRIES*4)
 
 #endif /* FS_DEFINES_H */
