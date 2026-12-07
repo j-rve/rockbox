@@ -2726,13 +2726,42 @@ static void transfer_pool_write(struct bpb *fat_bpb, sector_t start, long count,
 #endif /* HAVE_DC_READAHEAD */
 
 /* helper for fat_readwrite */
-static long transfer(struct bpb *fat_bpb, sector_t start, long count,
-                     char *buf, bool write)
+/* read sectors through the disk cache, leaving them resident for later
+ * readers; used for directory data, which path lookups re-read constantly */
+static long transfer_cached(struct bpb *fat_bpb, sector_t start, long count,
+                            char *buf)
 {
     long rc = 0;
 
-    DEBUGF("%s(s=%llx, c=%lx, wr=%u)\n", __func__,
-           (uint64_t)(start + fat_bpb->startsector), count, write ? 1 : 0);
+    dc_lock_cache();
+
+    for (; count > 0; count--, start++, buf += LOG_SECTOR_SIZE(fat_bpb))
+    {
+        void *sec = cache_sector(fat_bpb, start);
+        if (!sec)
+        {
+            rc = -1;
+            break;
+        }
+
+        memcpy(buf, sec, LOG_SECTOR_SIZE(fat_bpb));
+    }
+
+    dc_unlock_cache();
+    return rc;
+}
+
+static long transfer(struct bpb *fat_bpb, sector_t start, long count,
+                     char *buf, bool write, bool cached)
+{
+    long rc = 0;
+
+    DEBUGF("%s(s=%llx, c=%lx, wr=%u, ca=%u)\n", __func__,
+           (uint64_t)(start + fat_bpb->startsector), count, write ? 1 : 0,
+           cached ? 1 : 0);
+
+    if (cached && !write)
+        return transfer_cached(fat_bpb, start, count, buf);
 
 #ifdef HAVE_DC_READAHEAD
     const bool pool_ra = DC_RA_SECTORS > 0 &&
@@ -2832,8 +2861,8 @@ static long transfer(struct bpb *fat_bpb, sector_t start, long count,
     return 0;
 }
 
-long fat_readwrite(struct fat_filestr *filestr, unsigned long sectorcount,
-                   void *buf, bool write)
+static long readwrite(struct fat_filestr *filestr, unsigned long sectorcount,
+                      void *buf, bool write, bool cached)
 {
     struct fat_file * const file = filestr->fatfilep;
     struct bpb * const fat_bpb = FAT_BPB(file->volume);
@@ -2927,7 +2956,8 @@ long fat_readwrite(struct fat_filestr *filestr, unsigned long sectorcount,
         if (sector != last || count >= FAT_MAX_TRANSFER_SIZE)
         {
             /* not sequential/over limit */
-            rc = transfer(fat_bpb, last - count + 1, count, buf, write);
+            rc = transfer(fat_bpb, last - count + 1, count, buf, write,
+                          cached);
             if (rc < 0)
                 FAT_ERROR(rc * 10 - 2);
 
@@ -2943,7 +2973,7 @@ long fat_readwrite(struct fat_filestr *filestr, unsigned long sectorcount,
     if (count)
     {
         /* transfer any remainder */
-        rc = transfer(fat_bpb, last - count + 1, count, buf, write);
+        rc = transfer(fat_bpb, last - count + 1, count, buf, write, cached);
         if (rc < 0)
             FAT_ERROR(rc * 10 - 3);
 
@@ -2962,6 +2992,12 @@ fat_error:
         DEBUGF("Sectors transferred: %ld\n", rc);
 
     return rc;
+}
+
+long fat_readwrite(struct fat_filestr *filestr, unsigned long sectorcount,
+                   void *buf, bool write)
+{
+    return readwrite(filestr, sectorcount, buf, write, false);
 }
 
 void fat_rewind(struct fat_filestr *filestr)
@@ -3130,7 +3166,10 @@ int fat_readdir(struct fat_filestr *dirstr, struct fat_dirscan_info *scan,
                     FAT_ERROR(rc2 * 10 - 2);
             }
 
-            int rc2 = fat_readwrite(dirstr, 1, cachep->buffer, false);
+            /* directory sectors go through the disk cache: path lookups
+               rescan the same parent directories over and over, and
+               directory entry writes are already made in the cache */
+            int rc2 = readwrite(dirstr, 1, cachep->buffer, false, true);
             if (rc2 <= 0)
             {
                 if (rc2 == 0)
