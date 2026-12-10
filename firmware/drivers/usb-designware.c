@@ -119,7 +119,41 @@ struct usb_dw_ep
     int8_t status;
     uint8_t active;
     uint8_t busy;
+    /* High-speed isochronous (micro)frame parity tracking */
+    uint8_t iso_odd;        /* arm for odd (1) or even (0) microframes */
+    uint8_t iso_synced;     /* a packet was transferred with this parity */
+    uint8_t iso_tries;      /* parity flips left before giving up */
+    uint16_t iso_frame;     /* frame of last arm, flip or transfer */
 };
+
+/*
+ * A high-speed isochronous endpoint with bInterval > 1 is serviced every
+ * 2^(bInterval-1) microframes, always an even number, so all of its
+ * packets arrive in microframes of the same parity. Which parity is
+ * chosen by the host. The core only transfers a packet in a microframe
+ * whose parity matches the endpoint's EO_FrNum, so an endpoint armed with
+ * the wrong parity never receives (OUT) or sends (IN) anything.
+ *
+ * The parity is found by trial: while an armed endpoint has not
+ * transferred a packet, each incomplete isochronous transfer interrupt
+ * for its direction (raised for armed isochronous endpoints that missed
+ * their microframe) is used to flip the parity once at least
+ * ISO_HUNT_FRAMES frames have passed without a transfer, covering two
+ * full service intervals of the slowest supported endpoint (bInterval 4,
+ * 8 microframes). Once a packet is transferred the parity is kept for
+ * later transfers.
+ */
+#define ISO_HUNT_FRAMES 2
+/* Flips before giving up, so an endpoint the host has stopped serving
+ * does not keep the interrupt running. Re-arming starts a new search. */
+#define ISO_HUNT_TRIES  16
+/* A transfer started this many frames after the last packet is treated
+ * as a new stream, whose phase may differ. */
+#define ISO_RESYNC_FRAMES 4
+/* Interrupt raised at the end of a (micro)frame in which an armed
+ * isochronous endpoint of this direction missed its transfer */
+#define ISO_INCOMP_INT(epdir) \
+    ((epdir) == USB_DW_EPDIR_IN ? IISOIXFR : IPXFR)
 
 static const char* const dw_dir_str[USB_DW_NUM_DIRS] =
 {
@@ -651,6 +685,12 @@ static void usb_dw_configure_ep(const struct usb_drv_ep_alloc_ctx* ctx, int epnu
         epctl |= DTXFNUM(ctx->assigned_txfifos[epnum]);
     }
 
+    /* A newly configured endpoint may be served on a different phase */
+    struct usb_dw_ep* dw_ep = usb_dw_get_ep(epnum, epdir);
+    dw_ep->iso_odd = 0;
+    dw_ep->iso_synced = false;
+    dw_ep->iso_tries = 0;
+
     DWC_EPCTL(epnum, epdir) = epctl;
 }
 
@@ -667,9 +707,13 @@ static void usb_dw_reset_endpoints(void)
             dw_ep->active = !ep;
             dw_ep->busy = false;
             dw_ep->status = -1;
+            dw_ep->iso_odd = 0;
+            dw_ep->iso_synced = false;
+            dw_ep->iso_tries = 0;
             semaphore_release(&dw_ep->complete);
         }
     }
+    DWC_GINTMSK &= ~(IPXFR | IISOIXFR);
 
 #if CONFIG_CPU == S5L8701
     /*
@@ -751,12 +795,30 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
          *
          * TODO: this needs to take into account the endpoint's bInterval,
          * and currently will not work for USB 2.0 endpoints that require
-         * one packet per microframe. For slower USB 2.0 endpoints data is
-         * only transferred on *even* frames; SETD1PIDOF is not used.
-         * This also breaks for USB 1.0 endpoints with bInterval > 1 for
-         * the same reason.
+         * one packet per microframe. High-speed endpoints use the parity
+         * found by usb_dw_iso_hunt(). This also breaks for USB 1.0
+         * endpoints with bInterval > 1.
          */
-        if (usb_drv_port_speed() || (usb_drv_get_frame_number() & 1))
+        if (usb_drv_port_speed())
+        {
+            uint16_t frame = usb_drv_get_frame_number();
+            if (dw_ep->iso_synced &&
+                ((frame - dw_ep->iso_frame) & 0x7ff) > ISO_RESYNC_FRAMES)
+                dw_ep->iso_synced = false;
+
+            DWC_EPCTL(epnum, epdir) |= EPENA | nak |
+                (dw_ep->iso_odd ? SETD1PIDOF : SETD0PIDEF);
+
+            if (!dw_ep->iso_synced)
+            {
+                uint32_t incomp = ISO_INCOMP_INT(epdir);
+                dw_ep->iso_frame = frame;
+                dw_ep->iso_tries = ISO_HUNT_TRIES;
+                DWC_GINTSTS = incomp;
+                DWC_GINTMSK |= incomp;
+            }
+        }
+        else if (usb_drv_get_frame_number() & 1)
             DWC_EPCTL(epnum, epdir) |= EPENA | nak | SETD0PIDEF;
         else
             DWC_EPCTL(epnum, epdir) |= EPENA | nak | SETD1PIDOF;
@@ -1013,6 +1075,11 @@ static void usb_dw_iepint(int ep)
 
     if (epints & XFRC)
     {
+        /* Record the parity as found before the completion callback,
+         * which may start another transfer straight away. */
+        struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_IN);
+        dw_ep->iso_synced = true;
+        dw_ep->iso_frame = usb_drv_get_frame_number();
         usb_dw_handle_xfer_complete(ep, USB_DW_EPDIR_IN);
     }
 }
@@ -1058,9 +1125,63 @@ static void usb_dw_oepint(int ep)
     {
         if (epints & XFRC)
         {
+            /* Record the parity as found before the completion callback,
+             * which may re-arm the endpoint straight away. */
+            struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_OUT);
+            dw_ep->iso_synced = true;
+            dw_ep->iso_frame = usb_drv_get_frame_number();
             usb_dw_handle_xfer_complete(ep, USB_DW_EPDIR_OUT);
         }
     }
+}
+
+/* Incomplete isochronous transfer: search for the microframe parity of
+ * armed high-speed isochronous endpoints of one direction that have not
+ * transferred anything. */
+static void usb_dw_iso_hunt(enum usb_dw_epdir epdir)
+{
+    bool hunting = false;
+    uint16_t frame = usb_drv_get_frame_number();
+
+    for (int ep = 1; ep < USB_NUM_ENDPOINTS; ep++)
+    {
+        if (!(usb_endpoints & (1 << (ep + USB_DW_DIR_OFF(epdir)))))
+            continue;
+
+        struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, epdir);
+        uint32_t epctl = DWC_EPCTL(ep, epdir);
+        if (dw_ep->iso_synced || !dw_ep->busy || !dw_ep->iso_tries ||
+            !(epctl & EPENA) ||
+            ((epctl >> 18) & 0x3) != EPTYP_ISOCHRONOUS)
+            continue;
+
+        if (((frame - dw_ep->iso_frame) & 0x7ff) < ISO_HUNT_FRAMES)
+        {
+            hunting = true;
+            continue;
+        }
+
+        /* Stop the transfer, which has not moved any data, and restart
+         * it on the other parity. For IN endpoints flushing also empties
+         * the TX FIFO, so the packet is fetched again by the restart. */
+        void* buf = dw_ep->req_addr;
+        uint32_t size = dw_ep->req_size;
+        dw_ep->iso_odd ^= 1;
+        dw_ep->iso_tries--;
+        usb_dw_flush_endpoint(ep, epdir);
+        dw_ep->req_addr = buf;
+        dw_ep->req_size = size;
+        uint8_t tries = dw_ep->iso_tries;
+        usb_dw_epstart(ep, epdir, buf, size);
+        dw_ep->iso_tries = tries;
+        logf("%s: %s%d trying %s microframes", __func__, dw_dir_str[epdir],
+             ep, dw_ep->iso_odd ? "odd" : "even");
+        if (tries)
+            hunting = true;
+    }
+
+    if (!hunting)
+        DWC_GINTMSK &= ~ISO_INCOMP_INT(epdir);
 }
 
 static void usb_dw_irq(void)
@@ -1129,6 +1250,18 @@ static void usb_dw_irq(void)
                 usb_dw_oepint(ep);
             }
         }
+    }
+
+    if (gintsts & IPXFR)
+    {
+        DWC_GINTSTS = IPXFR;
+        usb_dw_iso_hunt(USB_DW_EPDIR_OUT);
+    }
+
+    if (gintsts & IISOIXFR)
+    {
+        DWC_GINTSTS = IISOIXFR;
+        usb_dw_iso_hunt(USB_DW_EPDIR_IN);
     }
 
     if (gintsts & USBRST)
