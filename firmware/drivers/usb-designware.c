@@ -123,6 +123,7 @@ struct usb_dw_ep
     uint8_t iso_odd;        /* arm for odd (1) or even (0) microframes */
     uint8_t iso_synced;     /* a packet was transferred with this parity */
     uint8_t iso_tries;      /* parity flips left before giving up */
+    uint8_t iso_known;      /* parity came from a transfer or IN token */
     uint16_t iso_frame;     /* frame of last arm, flip or transfer */
 };
 
@@ -154,6 +155,52 @@ struct usb_dw_ep
  * isochronous endpoint of this direction missed its transfer */
 #define ISO_INCOMP_INT(epdir) \
     ((epdir) == USB_DW_EPDIR_IN ? IISOIXFR : IPXFR)
+
+/*
+ * Isochronous IN endpoints can do better than trial: the host's IN tokens
+ * show the phase directly. When the host polls an IN endpoint that has
+ * nothing to send, the core answers with a zero-length packet and raises
+ * the endpoint's NAK interrupt, and the microframe number in DSTS at that
+ * moment is the one the host polls in. Linux's dwc2 driver starts its
+ * isochronous IN streams the same way (dwc2_gadget_handle_nak()).
+ *
+ * This matters when a stream is started long before the host begins to
+ * poll it, as iAP does: the stream alternate setting is selected at
+ * connection, but the accessory may only start reading audio after
+ * authentication, seconds later. The trial search has given up by then,
+ * and an endpoint left armed on the wrong parity never sends.
+ *
+ * So a high-speed isochronous IN endpoint whose parity was never
+ * established, or whose trial search found nothing sent, is left disarmed
+ * with its transfer waiting. The NAK interrupt cannot simply be enabled
+ * for that time: it is raised for every IN endpoint the host polls
+ * without data, including EP0 and an idle interrupt endpoint (8000 times
+ * a second at bInterval 1), and during the iAP handshake that flood keeps
+ * the accessory's requests from being served in time. Instead:
+ *  - while waiting, the NAK interrupt stays masked; the NAK status bit
+ *    still latches, and a tick task checks it to see when the host starts
+ *    polling the endpoint;
+ *  - it then enables the NAK interrupt, and the next NAK on the endpoint
+ *    sets its parity from the current microframe and arms the transfer.
+ *    A NAK on an armed endpoint whose phase is not yet confirmed does the
+ *    same, after stopping it;
+ *  - the interrupt is masked again once the packet is sent, or by the
+ *    next tick if the host stopped polling.
+ * The NAK interrupt is not available on every core revision (the iPod
+ * Classic's core never raises it). Until a NAK has been seen, the trial
+ * search above is used, and once it ends without a transfer the tick
+ * task keeps flipping the parity slowly, see usb_dw_iso_tick().
+ */
+#ifndef USB_DW_ARCH_SLAVE
+/* Set once the core has raised a NAK interrupt, so it implements it */
+static bool iso_nak_seen;
+static bool iso_tick_added;
+#define ISO_NAK_SEEN() iso_nak_seen
+#else
+/* In slave mode a disabled endpoint's FIFO is not filled on demand, so
+ * do not leave endpoints disarmed waiting for a token. */
+#define ISO_NAK_SEEN() false
+#endif
 
 static const char* const dw_dir_str[USB_DW_NUM_DIRS] =
 {
@@ -217,6 +264,122 @@ static uint32_t usb_dw_calc_packets(uint32_t size, uint32_t maxpktsize)
 {
     return MAX(1, (size + maxpktsize - 1) / maxpktsize);
 }
+
+static bool usb_dw_is_iso(int epnum, enum usb_dw_epdir epdir)
+{
+    return ((DWC_EPCTL(epnum, epdir) >> 18) & 0x3) == EPTYP_ISOCHRONOUS;
+}
+
+/* GINTMSK and DIEPMSK bits used for isochronous endpoints are also
+ * changed from the tick task, which can interrupt code that only has the
+ * USB interrupt masked. */
+static void usb_dw_set_gintmsk(uint32_t bits, bool enable)
+{
+    int oldlevel = disable_irq_save();
+    if (enable)
+        DWC_GINTMSK |= bits;
+    else
+        DWC_GINTMSK &= ~bits;
+    restore_irq(oldlevel);
+}
+
+static void usb_dw_set_nakmsk(bool enable)
+{
+    int oldlevel = disable_irq_save();
+    if (enable)
+        DWC_DIEPMSK |= NAKINTRPT;
+    else
+        DWC_DIEPMSK &= ~NAKINTRPT;
+    restore_irq(oldlevel);
+}
+
+/* A high-speed isochronous IN endpoint with a transfer waiting whose
+ * phase is not confirmed by a sent packet */
+static bool usb_dw_iso_in_unsynced(int ep)
+{
+    struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_IN);
+    return (usb_endpoints & (1 << ep)) && dw_ep->busy &&
+           !dw_ep->iso_synced && usb_dw_is_iso(ep, USB_DW_EPDIR_IN);
+}
+
+/* An endpoint of usb_dw_iso_in_unsynced() that is armed and still within
+ * its trial search, so the NAK interrupt is only on for a bounded time */
+static bool usb_dw_iso_in_trying(int ep)
+{
+    return usb_dw_iso_in_unsynced(ep) && (DWC_DIEPCTL(ep) & EPENA) &&
+           usb_dw_get_ep(ep, USB_DW_EPDIR_IN)->iso_tries;
+}
+
+/* Enable the NAK interrupt while a high-speed isochronous IN endpoint is
+ * armed and its phase is not yet confirmed. Endpoints that are waiting
+ * disarmed are left to usb_dw_iso_tick(). */
+static void usb_dw_update_nakmsk(void)
+{
+    bool want = false;
+
+    if (usb_drv_port_speed())
+        for (int ep = 1; ep < USB_NUM_ENDPOINTS && !want; ep++)
+            want = usb_dw_iso_in_trying(ep);
+
+    usb_dw_set_nakmsk(want);
+}
+
+#ifndef USB_DW_ARCH_SLAVE
+/* Runs every tick while the driver is up. Opens the NAK interrupt for an
+ * endpoint waiting disarmed once its latched NAK status shows the host is
+ * polling it, and closes it again if nothing needs it.
+ *
+ * On a core without the NAK interrupt, an endpoint whose trial search
+ * ended without sending anything would stay armed on one parity for good,
+ * as the host may simply not have been polling yet. Allow it one more
+ * flip each tick, so it alternates every 10 ms until the host polls it.
+ * The flip itself is done by usb_dw_iso_hunt() from the next incomplete
+ * isochronous IN interrupt. */
+static void usb_dw_iso_tick(void)
+{
+    bool open = false;
+    bool kick = false;
+
+    if (!usb_drv_port_speed())
+        return;
+
+    int oldlevel = disable_irq_save();
+    for (int ep = 0; ep < USB_NUM_ENDPOINTS; ep++)
+    {
+        if (!(usb_endpoints & (1 << ep)))
+            continue;
+
+        uint32_t latched = DWC_DIEPINT(ep) & NAKINTRPT;
+        if (latched)
+            iso_nak_seen = true;
+
+        if (!ep || !usb_dw_iso_in_unsynced(ep))
+            continue;
+
+        if (DWC_DIEPCTL(ep) & EPENA)
+        {
+            struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_IN);
+            if (!dw_ep->iso_tries)
+            {
+                dw_ep->iso_tries = 1;
+                kick = true;
+            }
+            else
+                open = true;    /* see usb_dw_update_nakmsk() */
+        }
+        else if (latched)
+        {
+            /* The host polls this endpoint: catch its next token */
+            DWC_DIEPINT(ep) = NAKINTRPT;
+            open = true;
+        }
+    }
+    usb_dw_set_nakmsk(open);
+    if (kick)
+        usb_dw_set_gintmsk(IISOIXFR, true);
+    restore_irq(oldlevel);
+}
+#endif
 
 static int usb_dw_get_stall(int epnum, enum usb_dw_epdir epdir)
 {
@@ -646,6 +809,9 @@ static void usb_dw_flush_endpoint(int epnum, enum usb_dw_epdir epdir)
     /* Clear all channel interrupts to avoid to process
        pending tokens for the flushed EP. */
     DWC_EPINT(epnum, epdir) = DWC_EPINT(epnum, epdir);
+
+    if (epnum && epdir == USB_DW_EPDIR_IN)
+        usb_dw_update_nakmsk();
 }
 
 static void usb_dw_unconfigure_ep(int epnum, enum usb_dw_epdir epdir)
@@ -690,6 +856,7 @@ static void usb_dw_configure_ep(const struct usb_drv_ep_alloc_ctx* ctx, int epnu
     dw_ep->iso_odd = 0;
     dw_ep->iso_synced = false;
     dw_ep->iso_tries = 0;
+    dw_ep->iso_known = false;
 
     DWC_EPCTL(epnum, epdir) = epctl;
 }
@@ -710,10 +877,12 @@ static void usb_dw_reset_endpoints(void)
             dw_ep->iso_odd = 0;
             dw_ep->iso_synced = false;
             dw_ep->iso_tries = 0;
+            dw_ep->iso_known = false;
             semaphore_release(&dw_ep->complete);
         }
     }
-    DWC_GINTMSK &= ~(IPXFR | IISOIXFR);
+    usb_dw_set_gintmsk(IPXFR | IISOIXFR, false);
+    usb_dw_set_nakmsk(false);
 
 #if CONFIG_CPU == S5L8701
     /*
@@ -796,8 +965,8 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
          * TODO: this needs to take into account the endpoint's bInterval,
          * and currently will not work for USB 2.0 endpoints that require
          * one packet per microframe. High-speed endpoints use the parity
-         * found by usb_dw_iso_hunt(). This also breaks for USB 1.0
-         * endpoints with bInterval > 1.
+         * found by usb_dw_iso_hunt() or, for IN, usb_dw_iso_in_nak().
+         * This also breaks for USB 1.0 endpoints with bInterval > 1.
          */
         if (usb_drv_port_speed())
         {
@@ -806,8 +975,24 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
                 ((frame - dw_ep->iso_frame) & 0x7ff) > ISO_RESYNC_FRAMES)
                 dw_ep->iso_synced = false;
 
+            if (epdir == USB_DW_EPDIR_IN && !dw_ep->iso_synced)
+            {
+                /* Drop a NAK latched before now, its microframe is gone */
+                DWC_DIEPINT(epnum) = NAKINTRPT;
+                if (!dw_ep->iso_known && ISO_NAK_SEEN())
+                {
+                    /* Leave the endpoint disabled until the host polls it,
+                     * see usb_dw_iso_tick() and usb_dw_iso_in_nak() */
+                    usb_dw_update_nakmsk();
+                    return;
+                }
+            }
+
             DWC_EPCTL(epnum, epdir) |= EPENA | nak |
                 (dw_ep->iso_odd ? SETD1PIDOF : SETD0PIDEF);
+
+            if (epdir == USB_DW_EPDIR_IN && !dw_ep->iso_synced)
+                usb_dw_update_nakmsk();
 
             if (!dw_ep->iso_synced)
             {
@@ -815,7 +1000,7 @@ static void usb_dw_epstart(int epnum, enum usb_dw_epdir epdir,
                 dw_ep->iso_frame = frame;
                 dw_ep->iso_tries = ISO_HUNT_TRIES;
                 DWC_GINTSTS = incomp;
-                DWC_GINTMSK |= incomp;
+                usb_dw_set_gintmsk(incomp, true);
             }
         }
         else if (usb_drv_get_frame_number() & 1)
@@ -1044,9 +1229,43 @@ static void usb_dw_handle_token_mismatch(void)
 }
 #endif /* USB_DW_SHARED_FIFO */
 
+/* NAK interrupt on an IN endpoint: the host sent an IN token in the
+ * microframe given by dsts and was answered with a zero-length packet. For
+ * a high-speed isochronous endpoint with a transfer waiting and its phase
+ * not established, take the parity from that microframe (the host polls
+ * every 2^(bInterval-1) microframes, an even number) and (re)arm the
+ * transfer on it. No data has been sent, so the same packet is used. */
+static void usb_dw_iso_in_nak(int ep, uint32_t dsts)
+{
+    struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_IN);
+
+    if (!ep || !dw_ep->busy || dw_ep->iso_synced ||
+        !usb_drv_port_speed() || !usb_dw_is_iso(ep, USB_DW_EPDIR_IN))
+        return;
+
+    void* buf = dw_ep->req_addr;
+    uint32_t size = dw_ep->req_size;
+    dw_ep->iso_odd = (dsts >> 8) & 1;  /* bit 0 of SOFFN */
+    dw_ep->iso_known = true;
+
+    /* Armed, yet the host got a zero-length packet: wrong parity */
+    if (DWC_DIEPCTL(ep) & EPENA)
+    {
+        usb_dw_flush_endpoint(ep, USB_DW_EPDIR_IN);
+        dw_ep->req_addr = buf;
+        dw_ep->req_size = size;
+    }
+
+    logf("%s: IN%d armed for %s microframes", __func__, ep,
+         dw_ep->iso_odd ? "odd" : "even");
+    usb_dw_epstart(ep, USB_DW_EPDIR_IN, buf, size);
+}
+
 static void usb_dw_iepint(int ep)
 {
     uint32_t epints = DWC_DIEPINT(ep);
+    /* Read the microframe number first, it is the one the token came in */
+    uint32_t dsts = (epints & NAKINTRPT) ? DWC_DSTS : 0;
     DWC_DIEPINT(ep) = epints;
 
     if (epints & TOC)
@@ -1079,8 +1298,20 @@ static void usb_dw_iepint(int ep)
          * which may start another transfer straight away. */
         struct usb_dw_ep* dw_ep = usb_dw_get_ep(ep, USB_DW_EPDIR_IN);
         dw_ep->iso_synced = true;
+        dw_ep->iso_known = true;
         dw_ep->iso_frame = usb_drv_get_frame_number();
         usb_dw_handle_xfer_complete(ep, USB_DW_EPDIR_IN);
+        if (ep && usb_dw_is_iso(ep, USB_DW_EPDIR_IN))
+            usb_dw_update_nakmsk();
+    }
+
+    if (epints & NAKINTRPT)
+    {
+#ifndef USB_DW_ARCH_SLAVE
+        iso_nak_seen = true;
+#endif
+        /* Handled after XFRC: a packet that was sent needs nothing */
+        usb_dw_iso_in_nak(ep, dsts);
     }
 }
 
@@ -1166,14 +1397,27 @@ static void usb_dw_iso_hunt(enum usb_dw_epdir epdir)
          * the TX FIFO, so the packet is fetched again by the restart. */
         void* buf = dw_ep->req_addr;
         uint32_t size = dw_ep->req_size;
-        dw_ep->iso_odd ^= 1;
-        dw_ep->iso_tries--;
         usb_dw_flush_endpoint(ep, epdir);
         dw_ep->req_addr = buf;
         dw_ep->req_size = size;
+
+        if (epdir == USB_DW_EPDIR_IN && ISO_NAK_SEEN())
+        {
+            /* Nothing sent on this parity: the host may not be polling
+             * yet. Stop guessing and wait for its next IN token. */
+            dw_ep->iso_known = false;
+            usb_dw_epstart(ep, epdir, buf, size);
+            logf("%s: IN%d waiting for an IN token", __func__, ep);
+            continue;
+        }
+
+        dw_ep->iso_odd ^= 1;
+        dw_ep->iso_tries--;
         uint8_t tries = dw_ep->iso_tries;
         usb_dw_epstart(ep, epdir, buf, size);
         dw_ep->iso_tries = tries;
+        if (epdir == USB_DW_EPDIR_IN)
+            usb_dw_update_nakmsk();
         logf("%s: %s%d trying %s microframes", __func__, dw_dir_str[epdir],
              ep, dw_ep->iso_odd ? "odd" : "even");
         if (tries)
@@ -1181,7 +1425,7 @@ static void usb_dw_iso_hunt(enum usb_dw_epdir epdir)
     }
 
     if (!hunting)
-        DWC_GINTMSK &= ~ISO_INCOMP_INT(epdir);
+        usb_dw_set_gintmsk(ISO_INCOMP_INT(epdir), false);
 }
 
 static void usb_dw_irq(void)
@@ -1478,6 +1722,14 @@ static void usb_dw_init(void)
     usb_dw_target_clear_irq();
     usb_dw_target_enable_irq();
 
+#ifndef USB_DW_ARCH_SLAVE
+    if (!iso_tick_added)
+    {
+        tick_add_task(usb_dw_iso_tick);
+        iso_tick_added = true;
+    }
+#endif
+
     /* Soft reconnect */
     udelay(3000);
     DWC_DCTL &= ~SDIS;
@@ -1485,6 +1737,15 @@ static void usb_dw_init(void)
 
 static void usb_dw_exit(void)
 {
+#ifndef USB_DW_ARCH_SLAVE
+    /* Stop touching the registers before the clocks go */
+    if (iso_tick_added)
+    {
+        tick_remove_task(usb_dw_iso_tick);
+        iso_tick_added = false;
+    }
+#endif
+
     /* Soft disconnect */
     DWC_DCTL = SDIS;
     udelay(10);
