@@ -219,6 +219,7 @@
 #define DWC_DIEPINT(x)      (*((REG32_PTR_T)(OTGBASE + 0x908 + 0x20*(x))))
 #define DWC_DOEPINT(x)      (*((REG32_PTR_T)(OTGBASE + 0xb08 + 0x20*(x))))
     #define SETUPRECVD      (1u<<15) /* control OUT */
+    #define NAKINTRPT       (1u<<13) /* IN, NAK (ISO: zero-length) sent */
     #define TXFE            (1u<<7)  /* IN */
     #define BACK2BACKSETUP  (1u<<6)  /* control OUT */
     #define INEPNE          (1u<<6)  /* IN */
