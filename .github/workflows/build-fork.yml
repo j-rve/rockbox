@@ -1,0 +1,153 @@
+# Build Rockbox from the fork branch and publish the zips as a release.
+#
+# Runs after the daily rebase, and from the "Run workflow" button (use it
+# after pushing new commits to the fork branch yourself: pushes there do
+# not start workflows that live on the ci branch). A release is named
+# after the fork branch's commit, so a commit that already has a release
+# is not built again.
+#
+# The cross-compilers are built with tools/rockboxdev.sh on the first run
+# (this takes a while) and cached until that script changes.
+#
+# Put this in .github/workflows/ on the ci branch, next to rebase-fork.yml.
+
+name: Build fork
+
+on:
+  workflow_run:
+    workflows: ["Rebase fork on upstream"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/Rockbox/rockbox.git
+  BRANCH: fork
+  # Rockbox target names, as given to tools/configure --target=
+  TARGETS: ipod6g erosqnative
+  # rockboxdev.sh architectures for those targets, each with the compiler
+  # it installs: a = ARM, i = MIPS
+  TOOLCHAINS: a:arm-elf-eabi-gcc i:mipsel-elf-gcc
+  RBDEV_PREFIX: /opt/rbdev
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+
+      - name: Skip if this commit already has a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="fork-$(git rev-parse --short=10 HEAD)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "release $tag already exists"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build dependencies
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -q
+          # rockboxdev.sh checks for: gcc g++ xz bzip2 gzip make patch
+          # makeinfo automake libtool autoconf flex bison. On Debian and
+          # Ubuntu the libtool command is in libtool-bin, not libtool.
+          # zip and perl are for the firmware build.
+          sudo apt-get install -y -q build-essential xz-utils bzip2 gzip patch \
+            texinfo automake libtool libtool-bin autoconf flex bison gawk \
+            gettext zip perl
+
+      - name: Restore toolchains
+        if: steps.check.outputs.skip != 'true'
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.RBDEV_PREFIX }}
+          key: rbdev-${{ env.TOOLCHAINS }}-${{ hashFiles('tools/rockboxdev.sh') }}
+
+      - name: Build toolchains
+        if: steps.check.outputs.skip != 'true' && steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -u
+          sudo mkdir -p "$RBDEV_PREFIX"
+          sudo chown "$USER" "$RBDEV_PREFIX"
+          # rockboxdev.sh exits with status 0 when a download fails, so check
+          # for each compiler instead, and retry a failed architecture with
+          # another GNU mirror. GitHub only saves the cache if the job
+          # succeeds, so a failed toolchain is never cached.
+          for pair in $TOOLCHAINS; do
+            arch=${pair%%:*} cc=${pair#*:}
+            for mirror in https://ftpmirror.gnu.org https://ftp.gnu.org/gnu \
+                          https://mirrors.kernel.org/gnu; do
+              [ -x "$RBDEV_PREFIX/bin/$cc" ] && break
+              rm -rf "$RUNNER_TEMP/rbdev-dl" "$RUNNER_TEMP/rbdev-build"
+              GNU_MIRROR="$mirror" \
+              RBDEV_DOWNLOAD="$RUNNER_TEMP/rbdev-dl" \
+              RBDEV_BUILD="$RUNNER_TEMP/rbdev-build" \
+                tools/rockboxdev.sh --target="$arch" --prefix="$RBDEV_PREFIX" \
+                  --makeflags="-j$(nproc)" || true
+              [ -x "$RBDEV_PREFIX/bin/$cc" ] ||
+                echo "::warning::$cc not built using $mirror"
+            done
+            if [ ! -x "$RBDEV_PREFIX/bin/$cc" ]; then
+              echo "::error::could not build $cc"
+              exit 1
+            fi
+          done
+
+      - name: Build firmware
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$RBDEV_PREFIX/bin:$PATH"
+          mkdir dist
+          for target in $TARGETS; do
+            # Build the Eros Q with Apple's VID and a PID the accessory
+            # accepts, so iAP is compiled in (config.h enables it only for
+            # VID 0x05ac). The change is made in the working copy only and
+            # undone after the build; nothing is committed.
+            if [ "$target" = erosqnative ]; then
+              cfg=firmware/export/config/erosqnative.h
+              sed -i -e 's/^#define USB_VENDOR_ID 0xc502$/#define USB_VENDOR_ID 0x05ac/' \
+                     -e 's/^#define USB_PRODUCT_ID 0x0023$/#define USB_PRODUCT_ID 0x1209/' "$cfg"
+              grep -q '^#define USB_VENDOR_ID 0x05ac$' "$cfg" || {
+                echo "::error::could not set the iPod VID in $cfg"; exit 1; }
+            fi
+            mkdir "build-$target"
+            ( cd "build-$target" &&
+              ../tools/configure --target="$target" --type=N &&
+              make -j"$(nproc)" &&
+              make zip )
+            cp "build-$target/rockbox.zip" "dist/rockbox-$target.zip"
+            git checkout -- firmware/export/config/erosqnative.h
+          done
+
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet "$UPSTREAM" master
+          {
+            echo "Built from \`$BRANCH\` at $(git rev-parse --short=10 HEAD)," \
+                 "on upstream master $(git rev-parse --short=10 FETCH_HEAD)."
+            echo
+            echo "Commits on top of master:"
+            echo
+            git log --reverse --format='- %s' FETCH_HEAD..HEAD
+          } > notes.md
+          gh release create "$TAG" dist/*.zip \
+            --target "$(git rev-parse HEAD)" \
+            --title "$TAG" \
+            --notes-file notes.md
