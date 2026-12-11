@@ -1,0 +1,70 @@
+# Rebuild the fork branch on the latest upstream master.
+#
+# Commits whose Change-Id is already on upstream master are dropped, so a
+# change disappears from the fork once it is merged, even if a later patch
+# set or a reviewer's edit was what got merged. Commits whose diff is
+# already upstream are dropped too. If a commit no longer applies, the job
+# fails without pushing; GitHub emails you about the failed run, and you
+# rebase that one by hand.
+#
+# Put this in .github/workflows/ on the repository's default branch.
+
+name: Rebase fork on upstream
+
+on:
+  schedule:
+    - cron: '23 5 * * *'   # daily, 05:23 UTC
+  workflow_dispatch:        # "Run workflow" button
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/Rockbox/rockbox.git
+  BRANCH: fork              # your branch with the patches on top of master
+
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+
+      - name: Rebuild on upstream master
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet upstream master
+
+          old=$(git rev-parse HEAD)
+          base=$(git merge-base "$old" upstream/master)
+
+          # Change-Ids that reached master since the fork's base
+          git log --format=%b "$base"..upstream/master \
+            | grep -o '^Change-Id: I[0-9a-f]*' | sort -u > /tmp/merged || true
+
+          git checkout --quiet -B rebuilt upstream/master
+          for c in $(git rev-list --reverse "$base".."$old"); do
+            subject=$(git log -1 --format=%s "$c")
+            id=$(git log -1 --format=%b "$c" | grep -o '^Change-Id: I[0-9a-f]*' || true)
+            if [ -n "$id" ] && grep -qxF "$id" /tmp/merged; then
+              echo "merged upstream, dropped: $subject"
+              continue
+            fi
+            if ! git cherry-pick --empty=drop "$c"; then
+              git cherry-pick --abort
+              echo "::error::does not apply on master: $subject"
+              exit 1
+            fi
+          done
+
+          if [ "$(git rev-parse HEAD)" = "$old" ]; then
+            echo "already up to date"
+            exit 0
+          fi
+          git push --force-with-lease="$BRANCH:$old" origin "HEAD:$BRANCH"
