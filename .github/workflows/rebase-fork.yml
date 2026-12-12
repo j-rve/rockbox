@@ -1,4 +1,4 @@
-# Rebuild the fork branch on the latest upstream master.
+# Bring master up to upstream, and rebuild the fork branch on it.
 #
 # Commits whose Change-Id is already on upstream master are dropped, so a
 # change disappears from the fork once it is merged, even if a later patch
@@ -41,14 +41,24 @@ jobs:
           git remote add upstream "$UPSTREAM"
           git fetch --quiet upstream master
 
+          # Bring this repository's master up to upstream, then build the
+          # fork branch on it. This is a plain fast-forward push, so it is
+          # refused if master was ever changed here; then the fork branch
+          # is built on master as it is, with a warning.
+          if ! git push origin upstream/master:refs/heads/master; then
+            echo "::warning::could not fast-forward master to upstream"
+          fi
+          git fetch --quiet origin master
+          base_ref=origin/master
+
           old=$(git rev-parse HEAD)
-          base=$(git merge-base "$old" upstream/master)
+          base=$(git merge-base "$old" "$base_ref")
 
           # Change-Ids that reached master since the fork's base
-          git log --format=%b "$base"..upstream/master \
+          git log --format=%b "$base".."$base_ref" \
             | grep -o '^Change-Id: I[0-9a-f]*' | sort -u > /tmp/merged || true
 
-          git checkout --quiet -B rebuilt upstream/master
+          git checkout --quiet -B rebuilt "$base_ref"
           for c in $(git rev-list --reverse "$base".."$old"); do
             subject=$(git log -1 --format=%s "$c")
             id=$(git log -1 --format=%b "$c" | grep -o '^Change-Id: I[0-9a-f]*' || true)

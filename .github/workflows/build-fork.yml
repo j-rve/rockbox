@@ -23,7 +23,6 @@ permissions:
   contents: write
 
 env:
-  UPSTREAM: https://github.com/Rockbox/rockbox.git
   BRANCH: fork
   # Rockbox target names, as given to tools/configure --target=
   TARGETS: ipod6g erosqnative
@@ -138,10 +137,10 @@ jobs:
           TAG: ${{ steps.check.outputs.tag }}
         run: |
           set -euo pipefail
-          git fetch --quiet "$UPSTREAM" master
+          git fetch --quiet origin master
           {
             echo "Built from \`$BRANCH\` at $(git rev-parse --short=10 HEAD)," \
-                 "on upstream master $(git rev-parse --short=10 FETCH_HEAD)."
+                 "on master $(git rev-parse --short=10 FETCH_HEAD)."
             echo
             echo "Commits on top of master:"
             echo
