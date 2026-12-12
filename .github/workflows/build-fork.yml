@@ -145,6 +145,18 @@ jobs:
             echo "Commits on top of master:"
             echo
             git log --reverse --format='- %s' FETCH_HEAD..HEAD
+            echo
+            echo "**Note on the Eros Q build:** \`rockbox-erosqnative.zip\` is built"
+            echo "with Apple's USB vendor ID (0x05ac) and product ID 0x1209 in"
+            echo "place of the Eros Q's own, because Rockbox only includes iAP"
+            echo "support for that vendor ID. This lets car stereos and other"
+            echo "iPod accessories use it over USB, but it identifies itself as"
+            echo "an iPod to everything it is plugged into, including computers."
+            echo "This change is not part of the commits above and is not in"
+            echo "official Rockbox builds: the build workflow makes it in its"
+            echo "working copy just before building the Eros Q, see"
+            echo "[\`.github/workflows/build-fork.yml\`](https://github.com/$GITHUB_REPOSITORY/blob/ci/.github/workflows/build-fork.yml)"
+            echo "on the \`ci\` branch."
           } > notes.md
           gh release create "$TAG" dist/*.zip \
             --target "$(git rev-parse HEAD)" \
