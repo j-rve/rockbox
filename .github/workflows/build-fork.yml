@@ -79,25 +79,22 @@ jobs:
           set -u
           sudo mkdir -p "$RBDEV_PREFIX"
           sudo chown "$USER" "$RBDEV_PREFIX"
-          # rockboxdev.sh exits with status 0 when a download fails, so check
-          # for each compiler instead, and retry a failed architecture with
-          # another GNU mirror. GitHub only saves the cache if the job
-          # succeeds, so a failed toolchain is never cached.
+          # GNU mirrors sometimes drop the connection, so retry a failed
+          # architecture with another one. GitHub only saves the cache if
+          # the job succeeds, so a failed toolchain is never cached.
           for pair in $TOOLCHAINS; do
             arch=${pair%%:*} cc=${pair#*:}
+            built=false
             for mirror in https://ftpmirror.gnu.org https://ftp.gnu.org/gnu \
                           https://mirrors.kernel.org/gnu; do
-              [ -x "$RBDEV_PREFIX/bin/$cc" ] && break
-              rm -rf "$RUNNER_TEMP/rbdev-dl" "$RUNNER_TEMP/rbdev-build"
-              GNU_MIRROR="$mirror" \
-              RBDEV_DOWNLOAD="$RUNNER_TEMP/rbdev-dl" \
-              RBDEV_BUILD="$RUNNER_TEMP/rbdev-build" \
-                tools/rockboxdev.sh --target="$arch" --prefix="$RBDEV_PREFIX" \
-                  --makeflags="-j$(nproc)" || true
-              [ -x "$RBDEV_PREFIX/bin/$cc" ] ||
-                echo "::warning::$cc not built using $mirror"
+              if GNU_MIRROR="$mirror" tools/rockboxdev.sh --target="$arch" \
+                   --prefix="$RBDEV_PREFIX" --makeflags="-j$(nproc)"; then
+                built=true
+                break
+              fi
+              echo "::warning::$cc not built using $mirror"
             done
-            if [ ! -x "$RBDEV_PREFIX/bin/$cc" ]; then
+            if ! $built; then
               echo "::error::could not build $cc"
               exit 1
             fi
